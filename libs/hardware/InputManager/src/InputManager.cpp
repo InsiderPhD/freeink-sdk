@@ -2468,9 +2468,12 @@ void InputManager::pollTma525c(const unsigned long now) {
   // Bounded alongside the existing 128-byte report buffer; no heap allocation.
   TouchSnapshot next{};
   next.idsStable = true;
+  bool touchdownSeen = false;  // a record with the touch-down event: a contact's first report
   for (uint8_t i = 0; i < count; ++i) {
     const uint8_t* rec = &buf[headerBytes + i * recordBytes];
-    if (((rec[1] >> 5) & 0x03) == 3) continue;  // explicit lift-off record
+    const uint8_t event = (rec[1] >> 5) & 0x03;  // 1 = touch-down, 2 = move, 3 = lift-off
+    if (event == 3) continue;                    // explicit lift-off record
+    if (event == 1) touchdownSeen = true;
     const uint8_t id = rec[1] & 0x1F;
     const uint16_t x = static_cast<uint16_t>(rec[2]) | (static_cast<uint16_t>(rec[3]) << 8);
     const uint16_t y = static_cast<uint16_t>(rec[4]) | (static_cast<uint16_t>(rec[5]) << 8);
@@ -2521,6 +2524,19 @@ void InputManager::pollTma525c(const unsigned long now) {
   }
 
   touchPoint = next.points[0].point;
+  // A touch-down record while a contact is still tracked means the previous
+  // finger's lift-off report was never seen (the controller goes quiet while a
+  // finger rests, so the hold-over above is long). Start the new contact afresh:
+  // left to inherit the old down point and timestamp, a plain tap fires as a
+  // long press at once. No release is synthesized for the old contact, since a
+  // release and a press in one frame would route the old tap to the new point.
+  if (touchPressed && touchdownSeen && next.count == 1) {
+    LOG_INF("INPUT", "Picco touch: new contact %u before the last lift-off; restarting the contact",
+            next.points[0].id);
+    touchPressed = false;
+    touchLongPressFired = false;
+    touchSuppressed = false;
+  }
   if (!touchPressed) {
     touchPressedEvent = true;
     touchDownPoint = touchPoint;

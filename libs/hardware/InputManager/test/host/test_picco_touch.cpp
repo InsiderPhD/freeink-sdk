@@ -102,7 +102,7 @@ int main() {
   in.update();
   assert(in.isTouchPressed());
   bool longPress = false;
-  for (int i = 0; i < 30; ++i) {
+  for (int i = 0; i < 60; ++i) {  // 1.2 s of still finger, past TOUCH_LONG_PRESS_MS
     fakeNow += 20;
     in.update();
     float nx, ny;
@@ -112,6 +112,53 @@ int main() {
   fakeNow += 3100;
   in.update();
   assert(!in.isTouchPressed());
+
+  // A touch-down record while the previous contact never lifted starts a new
+  // contact: a tap there is a tap, not an instant long press with the stale
+  // down time, and a hold on the new contact still fires at the usual time.
+  Wire.push(touchReport(100, 200, 1));
+  fakeNow += 20;
+  in.update();
+  assert(in.isTouchPressed());
+  fakeNow += 2000;  // lift-off report lost; well inside the 3 s safety net
+  in.update();
+  assert(in.isTouchPressed());
+  Wire.push(touchReport(300, 500, 1));  // new finger, touch-down event
+  fakeNow += 20;
+  in.update();
+  assert(in.isTouchPressed() && in.wasTouchPressed());
+  {
+    float nx, ny;
+    assert(!in.wasTouchLongPress(nx, ny));
+  }
+  Wire.push(touchReport(300, 500, 3));
+  fakeNow += 100;
+  in.update();
+  float tapX, tapY;
+  assert(in.wasTouchTap(tapX, tapY));
+  assert(std::abs(tapX - 300 / 800.0f) < 0.01f);  // raw (300,500) lands at panel x 300: the new finger, not the stale one
+  in.update();
+  Wire.push(touchReport(100, 200, 1));
+  fakeNow += 20;
+  in.update();
+  fakeNow += 2000;
+  in.update();
+  Wire.push(touchReport(300, 500, 1));
+  fakeNow += 20;
+  in.update();
+  longPress = false;
+  for (int i = 0; i < 60; ++i) {
+    fakeNow += 20;
+    in.update();
+    float nx, ny;
+    longPress |= in.wasTouchLongPress(nx, ny);
+  }
+  assert(in.isTouchPressed() && longPress);
+  Wire.push(touchReport(300, 500, 3));
+  fakeNow += 20;
+  in.update();
+  assert(!in.isTouchPressed());
+  in.update();
   // Complete contacts and stable IDs feed the existing SDK rotation recognizer.
   rotatePair(in);
   send(in, contacts({}));
