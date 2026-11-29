@@ -552,9 +552,9 @@ class InputManager {
   static constexpr unsigned long TOUCH_MULTI_SWIPE_MAX_MS = 2000;
   static constexpr int TOUCH_MULTI_CONTACT_SEPARATION_SLOP_PX = 45;
   static constexpr int64_t TOUCH_CONTACT_ASSIGNMENT_AMBIGUITY_PX_SQ = 64;
-  // Same hold as the home key (HOME_KEY_LONG_PRESS_MS) and the firmware's button
-  // long presses; 500 ms was too short in use on the Picco.
-  static constexpr unsigned long TOUCH_LONG_PRESS_MS = 700;
+  // A deliberate hold, clear of a slow tap; 500 ms and 700 ms both felt too
+  // short in use on the Picco.
+  static constexpr unsigned long TOUCH_LONG_PRESS_MS = 1000;
   static constexpr uint8_t TOUCH_READ_COMMAND = 0x00;
   static constexpr uint8_t TOUCH_FRAME_SIZE = 16;
 
