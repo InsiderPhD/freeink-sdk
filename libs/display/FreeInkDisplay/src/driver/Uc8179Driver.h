@@ -105,6 +105,8 @@ class Uc8179Driver : public PanelDriver {
                                 uint16_t yStart, uint16_t numRows) override;
   void displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, const unsigned char* lut, bool factoryMode) override;
   void cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) override;
+  bool canUpdateGrayscaleWindow() const override { return _textAa.canUpdateWindow(); }
+  bool displayGrayscaleWindow(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h) override;
 
   // --- 16-level images (X4 Pro): Free-Ink #220's shape with this panel's doses (lut/Uc8179Gray16Luts.h) ---
   // Ported from jpirnay/freeink-sdk feat/x4pro-gray16 (d95e37a1, 5a16c8e9, 377d561a) without its 8-bit canvas

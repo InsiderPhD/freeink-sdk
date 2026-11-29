@@ -76,6 +76,12 @@ class Ssd2677Driver : public PanelDriver {
   void copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) override;
   void displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, const unsigned char* lut, bool factoryMode) override;
   void cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) override;
+  bool canUpdateGrayscaleWindow() const override { return _grayPending && _textAa.canUpdateWindow(); }
+  bool displayGrayscaleWindow(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h) override;
+#if FREEINK_DEVICE_PICCO
+  bool displayRetainedGrayscaleOverlay(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w,
+                                       uint16_t h) override;
+#endif
 
   // Absolute 16 levels on the Picco SE0400NQW47 (not the Sticky: its OTP
   // waveforms were never calibrated for this). Three draw passes (dissolve,
@@ -145,6 +151,7 @@ class Ssd2677Driver : public PanelDriver {
   bool _readerRefresh = false;
   bool _afterReader = false;  // last frame presented a book page
   bool _darkBackground = false;  // facade renders inverted frames
+  bool _glassUnknown = false;    // begin() ran and nothing has been painted since
   bool _needsPowerOn = true;
   bool _needsInitialFull = true;
   uint8_t _latchedWaveform = 0;  // Sticky: OTP waveform code currently latched (0 = none)
@@ -153,6 +160,7 @@ class Ssd2677Driver : public PanelDriver {
   bool _absoluteGray = false;  // the current gray pass began as a complete image
   bool _darkBorder = false;
   uint8_t _cdi = 0;  // CMD 0x50 value on the controller now; 0 = unknown (re-send)
+  bool _imageRetained = false;  // Picco: _old/_lsb still hold the image planes on the glass
   uint8_t* _lsb = nullptr;  // retained LSB mask: the renderer reuses its buffer for the MSB pass
   // Levels of the 16-level image on the glass (W*H/2 bytes, PSRAM), kept for
   // exitGray16's balance passes. Allocated on first use.
