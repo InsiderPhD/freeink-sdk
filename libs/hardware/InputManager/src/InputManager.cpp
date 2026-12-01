@@ -118,7 +118,7 @@ InputManager::InputManager()
 static constexpr uint32_t METALIO_BOOT_WAIT_MS = 3000;
 #endif
 
-void InputManager::begin() {
+void InputManager::begin(const bool deferTouch) {
 #if FREEINK_DEVICE_PICCO
   // pinMode preserves wake interrupt types; a held polled button must not trigger a level ISR.
   if (BoardConfig::isPicco() && BoardConfig::ACTIVE.input.power >= 0) {
@@ -137,7 +137,7 @@ void InputManager::begin() {
     pinMode(BUTTON_ADC_PIN_2, INPUT);
     pinMode(BoardConfig::ACTIVE.input.power, BoardConfig::ACTIVE.input.powerActiveHigh ? INPUT_PULLDOWN : INPUT_PULLUP);
     analogSetAttenuation(ADC_11db);
-    beginTouch();
+    if (deferTouch) beginTouchBus(); else beginTouch();
     return;
   }
 
@@ -152,7 +152,7 @@ void InputManager::begin() {
       pinMode(BoardConfig::ACTIVE.input.power,
               BoardConfig::ACTIVE.input.powerActiveHigh ? INPUT_PULLDOWN : INPUT_PULLUP);
     }
-    beginTouch();
+    if (deferTouch) beginTouchBus(); else beginTouch();
     return;
   }
 
@@ -172,7 +172,25 @@ void InputManager::begin() {
   if (BoardConfig::ACTIVE.input.power >= 0) {
     pinMode(BoardConfig::ACTIVE.input.power, BoardConfig::ACTIVE.input.powerActiveHigh ? INPUT_PULLDOWN : INPUT_PULLUP);
   }
-  beginTouch();
+  if (deferTouch) beginTouchBus(); else beginTouch();
+}
+
+void InputManager::beginTouchBus() {
+#if FREEINK_CAP_TOUCH
+  const auto& t = BoardConfig::ACTIVE.touch;
+  if (t.controller == BoardConfig::TouchController::None) return;
+  // GT911 (X4 Pro): the rail is active-low GPIO2; drive it now so the controller
+  // powers up while the rest of boot runs, and beginTouch()'s 50 ms wait is spent.
+  if (t.controller == BoardConfig::TouchController::Gt911 && t.powerEnable >= 0) {
+    gpio_hold_dis(static_cast<gpio_num_t>(t.powerEnable));
+    pinMode(t.powerEnable, OUTPUT);
+    digitalWrite(t.powerEnable, t.powerEnableActiveHigh ? HIGH : LOW);
+  }
+  if (t.sda >= 0 && t.scl >= 0) {
+    Wire.begin(t.sda, t.scl, 400000);
+    Wire.setTimeOut(10);
+  }
+#endif
 }
 
 int InputManager::getButtonFromADC(const int adcValue, const int ranges[], const int numButtons) {
@@ -2324,6 +2342,10 @@ void InputManager::beginTma525c() {
   if (t.irq >= 0) pinMode(t.irq, INPUT_PULLUP);  // active-low data-ready
 
   Wire.begin(t.sda, t.scl, 400000);
+  // A deferred start finds the bus already begun by the frontlight (LM3630A, same
+  // pins); Wire.begin() then keeps that clock, so set the 400 kHz both have always
+  // shared when touch started the bus first.
+  Wire.setClock(400000);
   Wire.setTimeOut(10);
 
   // Stock reset: HIGH, 1 ms, LOW 10 ms, HIGH, then 50 ms.
@@ -2581,6 +2603,7 @@ void InputManager::beginGt911() {
 
   if (t.sda >= 0 && t.scl >= 0) {
     Wire.begin(t.sda, t.scl, 400000);
+    Wire.setClock(400000);  // a no-op begin() on a bus beginTouchBus() already started keeps its clock
     Wire.setTimeOut(10);
   }
 

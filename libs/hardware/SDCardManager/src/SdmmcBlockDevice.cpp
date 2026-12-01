@@ -114,11 +114,19 @@ bool SdmmcBlockDevice::begin(const BoardConfig::SdmmcPins& pins) {
   esp_err_t mountErr = ESP_FAIL;
   bool lastFailureWasCardInit = false;
   for (int attempt = 0; attempt < 4; attempt++) {
-    if (sdPwr >= 0 && BoardConfig::ACTIVE.sd.powerCycleOnMount) {
+    if (sdPwr >= 0 && BoardConfig::ACTIVE.sd.powerCycleOnMount && attempt > 0) {
       digitalWrite(sdPwr, HIGH);
       delay(80);
       digitalWrite(sdPwr, LOW);  // run with the enable held LOW
       delay(120);
+    } else if (sdPwr >= 0 && BoardConfig::ACTIVE.sd.powerCycleOnMount) {
+      // First attempt: no OEM power cycle. Every boot here is a deep-sleep wake or
+      // a reset, and the sleep path drove the enable HIGH (card off) for the whole
+      // sleep, so the 80 ms "off" leg is already paid; only a short power-up settle
+      // is owed. That cycle was 200 of the X4 Pro's 269 ms SD mount (2026-12-01
+      // trace). A failed first attempt falls into the OEM cycle on the retries.
+      digitalWrite(sdPwr, LOW);
+      delay(20);
     } else if (sdPwr >= 0) {
       digitalWrite(sdPwr, BoardConfig::ACTIVE.sd.powerActiveHigh ? HIGH : LOW);  // keep the rail on
     }
@@ -132,7 +140,14 @@ bool SdmmcBlockDevice::begin(const BoardConfig::SdmmcPins& pins) {
     e = sdmmc_read_sectors(card, _dmaBuffer, 0, 1);
     mountErr = e;
     lastFailureWasCardInit = false;
-    if (e == ESP_OK) break;
+    if (e == ESP_OK) {
+      // Says whether the short first-attempt settle held on this unit, or the OEM
+      // power cycle had to step in (attempt > 0): the boot log's "sd mount" phase.
+      if (Serial && sdPwr >= 0 && BoardConfig::ACTIVE.sd.powerCycleOnMount)
+        Serial.printf("[%lu] [SD] SDMMC mounted on attempt %d (%s)\n", millis(), attempt + 1,
+                      attempt == 0 ? "short settle" : "OEM power cycle");
+      break;
+    }
   }
   if (mountErr != ESP_OK) {
     _beginError = lastFailureWasCardInit ? BeginError::CardNotDetected : BeginError::CardCommunicationFailure;

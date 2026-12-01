@@ -19,7 +19,17 @@
 class InputManager {
  public:
   InputManager();
-  void begin();
+  // deferTouch: configure the buttons only; the caller runs beginTouch() itself
+  // later (e.g. once the first screen is painting), so a controller's fixed
+  // power-on waits overlap the first frame instead of preceding it.
+  void begin(bool deferTouch = false);
+  // The touch controller's bring-up; begin() runs it unless deferTouch was set.
+  void beginTouch();
+  // The part of that bring-up other bus users depend on: begin the controller's
+  // I2C bus (shared with the RTC / gauge / charger / frontlight on the X4 Pro and
+  // Picco) and switch its power rail on. No waits. begin(deferTouch = true) runs
+  // this so a deferred beginTouch() leaves nothing else without a bus.
+  void beginTouchBus();
   // A4: stop touch and release the shared I2C bus after all other bus users finish.
   bool prepareForDeepSleep();
   uint8_t getState();
@@ -372,7 +382,7 @@ class InputManager {
   // Touch backend. Compiled only when FREEINK_CAP_TOUCH is set; dispatches on
   // BoardConfig::ACTIVE.touch.controller (CHSC6x, GT911, or FT5x06/FT6336).
   // Each driver's definitions exist only when its FREEINK_TOUCH_* flag is set.
-  void beginTouch();
+  // beginTouch() itself is public, for begin(deferTouch = true) callers.
   uint8_t serviceTouch();  // runs the machine; returns synthesized button mask
   void updateTouchFromIrq(unsigned long now,
                           int irqRaw);  // CHSC6x I2C poll + touch-bit gate
