@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory(prefix="uc8279c-a4-test-") as directory:
     root = Path(directory)
     for folder in ("driver", "bus", "lut"):
         (root / folder).mkdir()
-    for name in ("Uc8279cA4Driver.cpp", "Uc8279cA4Driver.h", "PanelDriver.h"):
+    for name in ("Uc8279cA4Driver.cpp", "Uc8279cA4Driver.h", "PanelDriver.h", "UcVcom.h"):
         shutil.copy2(SOURCE / "driver" / name, root / "driver" / name)
     shutil.copy2(SOURCE / "lut/Uc8279cA4Luts.h", root / "lut/Uc8279cA4Luts.h")
     shutil.copy2(SOURCE.parent / "include/GrayscaleCapabilities.h", root / "GrayscaleCapabilities.h")
@@ -47,7 +47,7 @@ class EpdBus {
   uint8_t command=0;
 public:
   unsigned refreshes=0, powerOffs=0, powerOns=0, deepSleeps=0, panelSettings=0;
-  std::vector<uint8_t> commands, lut23, lut24;
+  std::vector<uint8_t> commands, lut21, lut23, lut24;
   uint8_t interval=0, vcom=0;
   size_t lutBytes=0;
   std::vector<std::vector<uint8_t>> lut20s;
@@ -73,6 +73,7 @@ public:
   void cmdData(uint8_t c, const uint8_t* p, size_t n) {
     if(c==0x82 && n==1) vcom=*p;
     if(c==0x50 && n==1) interval=*p;
+    if(c==0x21) lut21.assign(p,p+n);
     if(c==0x23) lut23.assign(p,p+n);
     if(c==0x24) lut24.assign(p,p+n);
     if(c==0x20) { lutBytes=n; lut20s.emplace_back(p, p+n); }
@@ -110,9 +111,22 @@ inline void* heap_caps_malloc(size_t n, int) {
   return malloc(n);
 }
 """)
+    # Auto-measure stand-in: three recorded readings whose median is what the
+    # controller read on a bench unit; each refresh records one more.
+    (root / "UcVcomFake.cpp").write_text("""#include "driver/UcVcom.h"
+namespace freeink {
+unsigned vcomRecords = 0;
+uint8_t ucVcomFromHistory(uint8_t) { return 0x3c; }
+bool ucRecordVcomReading(EpdBus&, ucvcom::Window window) {
+  if (window.minReading == ucvcom::A4_WINDOW.minReading && window.maxReading == ucvcom::A4_WINDOW.maxReading)
+    ++vcomRecords;
+  return true;
+}
+}
+""")
     exe = root / "test_uc8279c_a4"
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra",
                     "-Wno-unused-parameter", "-I"+str(root), str(HERE / "test_uc8279c_a4.cpp"),
-                    str(root / "driver/Uc8279cA4Driver.cpp"), "-o", str(exe)], check=True)
+                    str(root / "driver/Uc8279cA4Driver.cpp"), str(root / "UcVcomFake.cpp"), "-o", str(exe)], check=True)
     for failed_buffer in (1, 2):
         subprocess.run([str(exe), str(failed_buffer)], check=True)

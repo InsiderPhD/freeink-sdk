@@ -933,16 +933,27 @@ void FreeInkDisplay::displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t 
 #if defined(SSD1677_PROBE_DEBUG) && SSD1677_PROBE_DEBUG
   Serial.printf("[EPD] displayWindow %u,%u %ux%u\n", x, y, w, h);
 #endif
-  if (_inverted || _inversionDirty) {
-    // A window diff would need an inverted controller baseline for just the
-    // requested region. A full refresh is simpler and keeps every driver
-    // correct without a second framebuffer.
+  // These drivers keep the complete displayed OLD plane in controller RAM.
+  bool invertWindow = false;
+#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+#if FREEINK_DRIVER_UC8279C
+  invertWindow = _inverted && _driver == &uc8279cA4Driver();
+#elif FREEINK_DRIVER_UC8279_X4
+  invertWindow = _inverted && _driver == &uc8279X4Driver();
+#endif
+#if FREEINK_DRIVER_UC8179
+  invertWindow |= _inverted && _driver == &uc8179Driver() && (BoardConfig::isX4Pro() || BoardConfig::isX4Classic());
+#endif
+#endif
+  if (_inversionDirty || (_inverted && !invertWindow)) {
     displayBuffer(FAST_REFRESH, turnOffScreen);
     return;
   }
   syncPendingAsync();
 #ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  if (invertWindow) invertBytes(frameBuffer, bufferSize);
   _driver->displayWindow(_bus, frameBuffer, nullptr, x, y, w, h, turnOffScreen);
+  if (invertWindow) invertBytes(frameBuffer, bufferSize);
   _shadowValid = false;
 #else
   _driver->displayWindow(_bus, frameBuffer, frameBufferActive, x, y, w, h, turnOffScreen);
@@ -999,6 +1010,7 @@ void FreeInkDisplay::displayGrayBuffer(bool turnOffScreen, const unsigned char* 
     return;
   }
   _driver->displayGray(_bus, frameBuffer, turnOffScreen, lut, factoryMode);
+  _refreshPending = _driver->grayRefreshInFlight();
 }
 
 void FreeInkDisplay::displayGrayCalibration(uint16_t customX, uint16_t customY, uint16_t customW, uint16_t customH) {
@@ -1208,7 +1220,9 @@ bool FreeInkDisplay::combinesGrayscaleBase() const { return grayscaleCapabilitie
 void FreeInkDisplay::cleanupGrayscaleBuffers(const uint8_t* bwBuffer) {
   cancelGrayscalePass();
   DisplayPmLock pmLock;
-  syncPendingAsync();
+  // A gray waveform still in flight is the driver's to finish: it waits only
+  // where its cleanup needs the bus, so the caller can render meanwhile.
+  if (!_driver->grayRefreshInFlight()) syncPendingAsync();
   if (!_inverted) {
     _driver->cleanupGrayscaleBuffers(_bus, bwBuffer);
   } else if (grayAllowed()) {
@@ -1556,6 +1570,24 @@ void FreeInkDisplay::setCustomLUT(bool enabled, const unsigned char* lutData) {
   DisplayPmLock pmLock;
   syncPendingAsync();
   _driver->setCustomLut(_bus, enabled, lutData);
+}
+
+void FreeInkDisplay::imageGrayLevels(uint8_t levels[4]) const {
+  if (_driver) {
+    _driver->imageGrayLevels(levels);
+    return;
+  }
+  levels[0] = 0;
+  levels[1] = 85;
+  levels[2] = 170;
+  levels[3] = 255;
+}
+
+void FreeInkDisplay::refreshVcom() {
+  if (!_driver) return;
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+  _driver->refreshVcom(_bus);
 }
 
 void FreeInkDisplay::deepSleep() {

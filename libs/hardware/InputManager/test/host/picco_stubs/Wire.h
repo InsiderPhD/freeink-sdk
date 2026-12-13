@@ -23,6 +23,7 @@ struct WireStub {
   std::vector<std::vector<uint8_t>> beforeWakeReply;
   bool begin(int, int, uint32_t) { return true; }
   void setTimeOut(int) {}
+  void setClock(uint32_t) {}
   void beginTransmission(uint8_t a) {
     address = a;
     tx.clear();

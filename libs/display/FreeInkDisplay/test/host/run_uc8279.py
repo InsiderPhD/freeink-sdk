@@ -65,6 +65,9 @@ class EpdBus {
   std::vector<uint8_t> curParam;
 public:
   std::vector<uint8_t> oldPlane, newPlane, lastBank, rawRegisters, lastBwBank;
+  std::vector<uint8_t> rows[5];  // last LUT row loaded into 0x20..0x24
+  struct Refresh { uint8_t oldByte, newByte; std::vector<uint8_t> rows[5]; };
+  std::vector<Refresh> drfs;     // plane byte 0 and LUT rows at each DRF
   unsigned refreshes=0, powerOffs=0;
   void cmd(uint8_t c) {
     if (command == 0x90 && curParam.size() == 9) {
@@ -73,7 +76,11 @@ public:
     }
     curParam.clear();
     command=c;
-    if(c==0x12) ++refreshes;
+    if(c==0x12) {
+      ++refreshes;
+      drfs.push_back({oldPlane.empty() ? uint8_t(0) : oldPlane[0], newPlane.empty() ? uint8_t(0) : newPlane[0], {}});
+      for(int r=0; r<5; ++r) drfs.back().rows[r] = rows[r];
+    }
     if(c==0x02) ++powerOffs;
     if(c==0x91) inPartial=true;
     if(c==0x92) inPartial=false;
@@ -86,6 +93,7 @@ public:
       ptlGateStart = static_cast<uint16_t>((p[4] << 8) | p[5]);
       ptlCursor = size_t(ptlGateStart) * 99u;
     }
+    if(command >= 0x20 && command <= 0x24 && (n == 42 || n == 49)) rows[command-0x20].assign(p,p+n);
     if(command == 0x20 && n == 42) lastBwBank.assign(p,p+n);
     if(n == 49) {
       if(command == 0x20) rawRegisters.clear();
