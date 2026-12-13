@@ -870,6 +870,17 @@ bool InputManager::wasTouchTap(float& nx, float& ny) const {
 #endif
 }
 
+bool InputManager::wasStationaryTouchTap() const {
+#if FREEINK_CAP_TOUCH
+  // touchMovedBeyondTapSlop is reset only on touch-down, so on the release
+  // frame it still describes the contact that just ended.
+  float nx, ny;
+  return wasTouchTap(nx, ny) && !touchMovedBeyondTapSlop;
+#else
+  return false;
+#endif
+}
+
 bool InputManager::wasTouchPressedAt(float& nx, float& ny) const {
 #if FREEINK_CAP_TOUCH
   // Press-edge analogue of wasTouchTap: true on the frame a touch begins,

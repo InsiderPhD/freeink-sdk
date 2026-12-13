@@ -147,6 +147,12 @@ class InputManager {
   // normalized to 0..1 in the panel's native frame; false when no tap completed
   // this update.
   bool wasTouchTap(float& nx, float& ny) const;
+  // True when this update's #wasTouchTap stayed within the tighter stationary
+  // slop (TOUCH_TAP_SLOP_PX) for its whole contact. A tap may roll up to the
+  // swipe threshold and still be a tap; this tells a deliberate stationary tap
+  // from a finger roll, for consumers that act irreversibly on a single tap.
+  // False when no tap completed this update.
+  bool wasStationaryTouchTap() const;
   // Press edge with the touch-down position normalized in the panel's native
   // frame.
   bool wasTouchPressedAt(float& nx, float& ny) const;
