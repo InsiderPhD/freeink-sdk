@@ -361,7 +361,6 @@ void FrontlightManager::applyLm3630a() {
   }
   if (!_i2cConfigured && !configureLm3630a()) return;
 
-  const uint8_t level = static_cast<uint16_t>(_brightness) * 255 / 100;
   // Constant-brightness warm/cool mix. configureLm3630a() leaves both banks in
   // the LM3630A's exponential mapping (REG_CTRL linear bits 0x10/0x08 clear),
   // where light ~ 0.85^(44 - (code + 1) / 5.8): half the code is ~3% of the
@@ -376,7 +375,23 @@ void FrontlightManager::applyLm3630a() {
     if (code < 4.0f) return 0;  // below the IC's lowest visible code
     return code >= 255.0f ? 255 : static_cast<uint8_t>(code + 0.5f);
   };
-  const float total = codeToLight(level);
+  // Brightness -> LED current. The brightness code alone bottoms out at code 4
+  // of the 17 mA full scale configureLm3630a() sets, which is still bright in a
+  // dark room. The full-scale current is a second dimming axis (TI SNVS974B:
+  // I_FS = 5 mA + 0.75 mA * code), so the slider runs geometrically -- an equal
+  // light ratio per percent -- from code 4 at 5 mA full scale (1%) to code 255
+  // at 17 mA (100%, unchanged), using the lowest full scale that reaches the
+  // requested current so the dim end keeps the code's fine steps.
+  constexpr float FS_MIN_MA = 5.0f;
+  constexpr float FS_STEP_MA = 0.75f;
+  constexpr int FS_MAX_CODE = 0x10;
+  const float minMa = FS_MIN_MA * codeToLight(4.0f);
+  const float maxMa = (FS_MIN_MA + FS_STEP_MA * FS_MAX_CODE) * codeToLight(255.0f);
+  const float totalMa = minMa * powf(maxMa / minMa, (_brightness - 1) / 99.0f);
+  const int fullScale =
+      totalMa <= FS_MIN_MA ? 0 : std::min(FS_MAX_CODE, static_cast<int>(ceilf((totalMa - FS_MIN_MA) / FS_STEP_MA)));
+  // Light as a fraction of the chosen full scale, the unit lightToCode() takes.
+  const float total = totalMa / (FS_MIN_MA + FS_STEP_MA * fullScale);
   const float warmShare = static_cast<float>(_warmPercent) / 100.0f;
   uint8_t warm = _warmPercent == 0 ? 0 : lightToCode(total * warmShare);
   uint8_t cool = _warmPercent == 100 ? 0 : lightToCode(total * (1.0f - warmShare));
@@ -395,6 +410,8 @@ void FrontlightManager::applyLm3630a() {
 
   lm3630aUpdate(0x00, 0x80, 0x00);  // leave software sleep
   delay(2);
+  lm3630aUpdate(0x05, 0x1f, static_cast<uint8_t>(fullScale));
+  lm3630aUpdate(0x06, 0x1f, static_cast<uint8_t>(fullScale));
   lm3630aWrite(0x03, warm);
   lm3630aWrite(0x04, cool);
   lm3630aUpdate(0x00, 0x04, warm >= 4 ? 0x04 : 0x00);
