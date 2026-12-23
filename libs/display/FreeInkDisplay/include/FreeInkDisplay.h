@@ -192,6 +192,13 @@ class FreeInkDisplay {
   // Measured L* x10 per level (0 = white .. 15 = darkest) of a clean 16-level
   // draw, or nullptr (PanelDriver::gray16LevelLstar).
   const int16_t* gray16LevelLstar() const;
+  // The same for the 16-level text turn (PanelDriver::gray16TextLevelLstar).
+  const int16_t* gray16TextLevelLstar() const;
+  // The text turn's levels inside a picture (PanelDriver::gray16TextPictureLstar).
+  const int16_t* gray16TextPictureLstar() const;
+  // Waveform calibration, development builds only (PanelDriver::displayLabFrame).
+  bool displayLabFrame(const uint8_t* bw, const uint8_t* red, const uint8_t* tables, const uint8_t* registers,
+                       size_t registersLen, bool hold);
   // The levels 16-level text's base draws black, and the one pulled back
   // inside the turn (-1: none) (PanelDriver::gray16DeepLevels).
   uint16_t gray16DeepLevels() const;

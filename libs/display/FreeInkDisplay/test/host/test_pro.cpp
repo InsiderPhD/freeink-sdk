@@ -14,7 +14,7 @@
 #include "src/lut/Ssd1677Luts.h"
 #include "src/lut/X4ProTextAaLuts.h"
 #include "src/lut/X4ProImageLuts.h"
-#include "src/lut/Uc8179Gray16Luts.h"
+#include "src/lut/Uc8179Gray16TextLuts.h"
 #undef private
 
 using namespace freeink;
@@ -1961,9 +1961,6 @@ static void testNonX3FacadeParity() {
   if constexpr (!std::is_same_v<Driver, Ssd1677Driver>) free(driver._grayBase);
 }
 
-// 16-level images on the X4 Pro (jpirnay's port): a full-refresh base and two table passes carrying
-// lut/Uc8179Gray16Luts.h's tables and registers byte for byte. A uniform level buffer makes every pixel take one
-// path, so each plane is uniform too. Our pin has no 8-bit canvas: the levels come in 4 bpp from the host.
 static std::vector<size_t> writesAt(const EpdBus& bus, uint8_t command) {
   std::vector<size_t> at;
   for (size_t i = 0; i < bus.writes.size(); ++i)
@@ -1976,61 +1973,171 @@ static bool visibleRowsAre(const Bytes& plane, uint8_t value) {
     if (plane[i] != value) return false;
   return true;
 }
+// 16-level pages (beginGray16Text / finishGray16Text): from a known B/W frame the base goes up by the turn's own
+// tables, no full refresh; each pixel takes the row its old and new tones call for; both passes carry the paths'
+// codes and the panel's VCOM; and the next Fast B/W frame leaves by the same turn.
+static void testUc8179Gray16Text() {
+  namespace g = freeink::uc8179_gray16_text;
+  Uc8179Driver d;
+  EpdBus bus;
+  d.begin(bus);
+  assert(d.gray16DeepLevels() == 0xFF00 && d.gray16TextSoftLevel() == -1);
+  for (int l = 1; l < 16; ++l) assert(g::kLevelTenths[l] < g::kLevelTenths[l - 1]);
+  for (int l = 0; l < 16; ++l) assert(g::kPaths[l].whiteBase == (l < 8));
+
+  // Pixel codes (DTM1 * 2 + DTM2) of the pixels 0..15 of the first row sent after `from`, last row first.
+  const auto codes = [&bus](const size_t frame) {
+    const auto red = writesAt(bus, 0x10), bw = writesAt(bus, 0x13);
+    const auto& r = bus.writes[red[frame]].bytes;
+    const auto& b = bus.writes[bw[frame]].bytes;
+    std::vector<int> out;
+    for (int p = 0; p < 16; ++p)
+      out.push_back(((r[p / 8] >> (7 - p % 8)) & 1) * 2 + ((b[p / 8] >> (7 - p % 8)) & 1));
+    return out;
+  };
+  const auto vcomSent = [&bus](const size_t frames) {
+    const auto at = writesAt(bus, 0x82);
+    size_t n = 0;
+    for (const auto i : at) n += bus.writes[i].bytes == std::vector<uint8_t>{0x14};
+    return n >= frames;
+  };
+  const std::vector<uint8_t> white(48000, 0xFF);
+  std::vector<uint8_t> levels(192000), base(48000);
+  const auto page = [&](const auto& levelOf) {
+    for (size_t i = 0; i < levels.size(); ++i)
+      levels[i] = static_cast<uint8_t>(levelOf(i * 2 % 16) << 4 | levelOf(i * 2 % 16 + 1));
+    for (size_t i = 0; i < base.size(); ++i) {
+      base[i] = 0;
+      for (int p = 0; p < 8; ++p)
+        if (levelOf(static_cast<int>(i * 8 % 16) + p) < 8) base[i] |= static_cast<uint8_t>(0x80 >> p);
+    }
+  };
+
+  d.display(bus, white.data(), nullptr, RefreshMode::Full, false);
+  page([](const int p) { return p; });
+  bus.clear();
+  assert(d.beginGray16Text(bus, base.data(), nullptr));
+  assert(writesAt(bus, 0x12).size() == 1 && vcomSent(1));
+  auto c = codes(0);
+  for (int p = 0; p < 16; ++p) assert(c[p] == (p < 8 ? 0 : 1));  // paper holds, ink goes black
+  bus.clear();
+  std::fill(base.begin(), base.end(), 0);  // the caller may reuse its buffer
+  assert(d.finishGray16Text(bus, levels.data(), true));
+  assert(writesAt(bus, 0x12).size() == 2 && vcomSent(2) && !d._isScreenOn);
+  c = codes(0);
+  for (int p = 0; p < 16; ++p) assert(c[p] == g::kPaths[p].pass1);
+  c = codes(1);
+  for (int p = 0; p < 16; ++p) assert(c[p] == g::kPaths[p].pass2);  // standing paper: no drive
+
+  // Next page, all paper: every old tone takes its erase, and pass 2 cleans where ink was.
+  page([](const int) { return 0; });
+  bus.clear();
+  assert(d.beginGray16Text(bus, base.data(), nullptr));
+  c = codes(0);
+  for (int p = 0; p < 16; ++p) assert(c[p] == (p == 0 ? 0 : p < 8 ? 3 : 2));
+  bus.clear();
+  assert(d.finishGray16Text(bus, levels.data(), true));
+  c = codes(1);
+  for (int p = 0; p < 16; ++p) assert(c[p] == (p == 0 ? 0 : 3));
+
+  // A black page over the 16 tones: black stays, the rest is driven.
+  page([](const int p) { return p; });
+  assert(d.beginGray16Text(bus, base.data(), nullptr) && d.finishGray16Text(bus, levels.data(), true));
+  page([](const int) { return 15; });
+  bus.clear();
+  assert(d.beginGray16Text(bus, base.data(), nullptr));
+  c = codes(0);
+  for (int p = 0; p < 16; ++p) assert(c[p] == (p == 15 ? 0 : 1));
+
+  // Skipped gray: the glass shows the base, and a menu's Fast frame leaves it by the turn, one refresh.
+  assert(d.finishGray16Text(bus, nullptr, true));
+  assert(!d.finishGray16Text(bus, levels.data(), true));  // nothing owed any more
+  bus.clear();
+  d.display(bus, white.data(), nullptr, RefreshMode::Fast, false);
+  assert(writesAt(bus, 0x12).size() == 1 && writesAt(bus, 0x20).size() == 1);
+  c = codes(0);
+  for (int p = 0; p < 16; ++p) assert(c[p] == 2);
+  assert(!d._needFullClear && d._oldPlaneValid && !d._g16OnPanel);
+  // The following Fast frame is an ordinary partial against that one.
+  bus.clear();
+  d.display(bus, white.data(), nullptr, RefreshMode::Fast, false);
+  assert(writesAt(bus, 0x91).size() == 1);
+
+  // The cadence: every scrubEvery turns, and 0 always, the base is a full refresh (paper in DTM1, no tables).
+  d.setGray16Turn(0);
+  bus.clear();
+  assert(d.beginGray16Text(bus, base.data(), nullptr));
+  assert(writesAt(bus, 0x20).empty() && writesAt(bus, 0x12).size() == 1);
+  assert(d.finishGray16Text(bus, levels.data(), true));
+}
+
+// Calibration frames: the caller's planes, tables and registers go out as given; a held frame keeps the panel
+// powered and skips the reset, the last one powers off, and the next B/W frame is a full one.
+static void testUc8179LabFrame() {
+  Uc8179Driver d;
+  EpdBus bus;
+  d.begin(bus);
+  std::vector<uint8_t> bw(48000, 0xA5), red(48000, 0x3C), tables(210);
+  for (size_t i = 0; i < tables.size(); ++i) tables[i] = static_cast<uint8_t>(i);
+  const uint8_t registers[] = {0x30, 0x01, 0x0F};
+  for (const bool hold : {true, false}) {
+    bus.clear();
+    assert(d.displayLabFrame(bus, bw.data(), red.data(), tables.data(), registers, sizeof(registers), hold));
+    for (unsigned t = 0; t < 5; ++t) {
+      const auto at = writesAt(bus, 0x20 + t);
+      assert(!at.empty());
+      assert(bus.writes[at[0]].bytes == std::vector<uint8_t>(tables.begin() + t * 42, tables.begin() + (t + 1) * 42));
+    }
+    assert(visibleRowsAre(bus.writes[writesAt(bus, 0x10)[0]].bytes, 0x3C));
+    assert(visibleRowsAre(bus.writes[writesAt(bus, 0x13)[0]].bytes, 0xA5));
+    assert(writesAt(bus, 0x12).size() == 1 && writesAt(bus, 0x02).size() == (hold ? 0u : 1u));
+    assert(d._isScreenOn == hold && d._needFullClear && !d._oldPlaneValid);
+  }
+  assert(!d.displayLabFrame(bus, nullptr, red.data(), tables.data(), registers, sizeof(registers), false));
+}
+
+// 16-level images: a full-refresh base, then the pages' two passes with the image's own paths, each at 200 Hz and
+// the panel's VCOM, pass 2 with VDL lowered. The next frame is a full one.
 static void testUc8179Gray16Image() {
-  namespace g = freeink::uc8179_gray16;
+  namespace g = freeink::uc8179_gray16_text;
   Uc8179Driver d;
   EpdBus bus;
   d.begin(bus);
   assert(d.supportsGray16Image());
   const int16_t* lstar = d.gray16LevelLstar();
-  assert(lstar && lstar[0] == 749 && lstar[15] == 165);
+  assert(lstar && lstar[0] == 705 && lstar[15] == 191);
   for (int l = 1; l < 16; ++l) assert(lstar[l] < lstar[l - 1]);  // strictly falling, 0 = lightest
-  assert(d.gray16DeepLevels() == 0 && d.gray16TextSoftLevel() == -1);  // no text-turn API on this panel
   std::vector<uint8_t> levels(800 * 480 / 2);
-  for (const uint8_t level : {uint8_t{0}, uint8_t{15}, uint8_t{7}}) {
-    std::fill(levels.begin(), levels.end(), static_cast<uint8_t>(level << 4 | level));
+  for (size_t i = 0; i < levels.size(); ++i) levels[i] = static_cast<uint8_t>((i * 2 % 16) << 4 | (i * 2 % 16 + 1));
+  // Twice: the second draw starts from the first one's picture, and must not take its tones into account.
+  for (int draw = 0; draw < 2; ++draw) {
     bus.clear();
     assert(d.displayGray16Image(bus, levels.data(), RefreshMode::Half, true));
-    const g::Path& path = g::kPaths[level];
-    // The base: one full refresh of the base plane.
-    const auto dtm2 = writesAt(bus, 0x13);
-    assert(dtm2.size() == 3);
-    assert(visibleRowsAre(bus.writes[dtm2[0]].bytes, path.whiteBase ? 0xFF : 0x00));
-    // Two passes: DTM1 = code bit 1, DTM2 = code bit 0, then the pass's tables and registers.
-    const auto tables = writesAt(bus, 0x21);
-    assert(tables.size() == 2);
-    const auto dtm1 = writesAt(bus, 0x10);
+    assert(writesAt(bus, 0x12).size() == 3 && writesAt(bus, 0x20).size() == 2);
+    const auto dtm2 = writesAt(bus, 0x13), tables = writesAt(bus, 0x20), dtm1 = writesAt(bus, 0x10);
+    const auto bitAt = [](const Bytes& plane, const int p) { return (plane[p / 8] >> (7 - p % 8)) & 1; };
+    for (int p = 0; p < 16; ++p) assert(bitAt(bus.writes[dtm2[0]].bytes, p) == (g::kImagePaths[p].whiteBase ? 1 : 0));
     for (int pass = 0; pass < 2; ++pass) {
-      const uint8_t code = pass == 0 ? path.pass1 : path.pass2;
-      const uint8_t* want = pass == 0 ? g::kPass1Tables : g::kPass2Tables;
       size_t red = 0, bw = 0;
-      for (size_t i : dtm1)
-        if (i < tables[pass] && (pass == 0 || i > tables[0])) red = i;
-      for (size_t i : dtm2)
-        if (i < tables[pass] && (pass == 0 || i > tables[0])) bw = i;
-      assert(red && bw);
-      assert(visibleRowsAre(bus.writes[red].bytes, (code & 2) ? 0xFF : 0x00));
-      assert(visibleRowsAre(bus.writes[bw].bytes, (code & 1) ? 0xFF : 0x00));
-      for (unsigned t = 0; t < 5; ++t) {
-        bool sent = false;
-        for (size_t i = tables[pass] - 1; i < bus.writes.size() && i < tables[pass] + 6; ++i)
-          if (bus.writes[i].command == 0x20 + t)
-            sent = bus.writes[i].bytes == Bytes(want + t * g::kTableLen, want + (t + 1) * g::kTableLen);
-        assert(sent);
+      for (const size_t i : dtm1)
+        if (i < tables[pass]) red = i;
+      for (const size_t i : dtm2)
+        if (i < tables[pass]) bw = i;
+      assert(pass == 0 || (red > tables[0] && bw > tables[0]));
+      for (int p = 0; p < 16; ++p) {
+        const int code = bitAt(bus.writes[red].bytes, p) * 2 + bitAt(bus.writes[bw].bytes, p);
+        assert(code == (pass == 0 ? g::kImagePaths[p].pass1 : g::kImagePaths[p].pass2));
       }
     }
-    // Pass 1 at 200 Hz on the controller's voltages; pass 2 at 200 Hz with VDL lowered to 8.4 V.
-    // The reset + init after each pass puts back the driver's own PLL (stock 50 Hz on X4 Pro).
-    size_t fastPll = 0;
-    for (size_t i : writesAt(bus, 0x30))
-      if (bus.writes[i].bytes == Bytes{0x0F}) ++fastPll;
-    assert(fastPll == 2 && !writesAt(bus, 0x01).empty());
-    assert(lastRegister(bus, 0x30) == 0x06);
-    bool lowered = false;
-    for (const auto& w : bus.writes)
-      if (w.command == 0x01 && w.bytes == Bytes{0x07, 0x17, 0x3A, 0x1E, 0x03}) lowered = true;
-    assert(lowered);
-    assert(d._needFullClear && !d._oldPlaneValid && !d._isScreenOn);
+    size_t fastPll = 0, vcom = 0, lowered = 0;
+    for (const auto& w : bus.writes) {
+      fastPll += w.command == 0x30 && w.bytes == Bytes{0x0F};
+      vcom += w.command == 0x82 && w.bytes == Bytes{0x14};
+      lowered += w.command == 0x01 && w.bytes == Bytes{0x07, 0x17, 0x3A, 0x1E, 0x03};
+    }
+    assert(fastPll == 2 && vcom >= 2 && lowered == 1);
+    assert(lastRegister(bus, 0x30) == 0x06);  // the reset after pass 2 puts back the driver's own PLL
+    assert(d._needFullClear && !d._oldPlaneValid && !d._isScreenOn && !d._g16OnPanel);
   }
   // Not an X4 Pro: refused, nothing sent.
   BoardConfig::ACTIVE.board = BoardConfig::Board::XteinkX4Classic;
@@ -2227,6 +2334,8 @@ int main(int argc, char** argv) {
   testGrayscaleWindowBounds();
   testUc8179GrayShadeSplit();
   testUc8179Gray16Image();
+  testUc8179LabFrame();
+  testUc8179Gray16Text();
   testUc8279X4WaveformSelection();
   testDirectSleep<Uc8179Driver>();
   testDirectSleep<Uc8279X4Driver>();

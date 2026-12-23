@@ -2584,6 +2584,7 @@ InputManager::Tma525cReport InputManager::readTma525cReport(const unsigned long 
     const int dx = absInt(static_cast<int>(stockX[0]) - static_cast<int>(stockX[1]));
     const int dy = absInt(static_cast<int>(stockY[0]) - static_cast<int>(stockY[1]));
     if (dy < PICCO_GHOST_ROW_PX && dx > PICCO_GHOST_SPAN_PX && atEdge(stockX[0]) != atEdge(stockX[1])) {
+      next.hiddenIds = 1UL << next.points[atEdge(stockX[0]) ? 0 : 1].id;
       if (atEdge(stockX[0])) next.points[0] = next.points[1];
       next.count = 1;
     }

@@ -8,7 +8,7 @@
 
 #include <utility>
 
-#include "../lut/Uc8179Gray16Luts.h"
+#include "../lut/Uc8179Gray16TextLuts.h"
 #include "../lut/UltraChipDirectGrayLuts.h"
 #if defined(BOARD_HAS_PSRAM)
 #include <esp_heap_caps.h>
@@ -278,6 +278,9 @@ void Uc8179Driver::begin(EpdBus& bus) {
   _s3Stock = BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro || BoardConfig::isX4Classic();
   _textAa.allocate(_s3Stock, _wb, _h);
   _textPolicy.reset();
+  _g16OnPanel = false;
+  _g16Begun = false;
+  _g16Turns = 0;
   _directGrayConfigured = false;
   _directGrayPass = false;
   _directGrayPlanes = 0;
@@ -447,7 +450,7 @@ void Uc8179Driver::streamPlaneXor(EpdBus& bus, uint8_t ramCmd, const uint8_t* lh
 void Uc8179Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t, uint16_t, uint16_t,
                                  uint16_t, bool turnOff) {
   // Keep the normal cleanup for the first B/W frame after gray or text AA.
-  if (!_s3Stock || _redriveAfterGray || _textAaRestoreOwed) {
+  if (!_s3Stock || _redriveAfterGray || _textAaRestoreOwed || _g16OnPanel) {
     display(bus, fb, prev, RefreshMode::Fast, turnOff);
     return;
   }
@@ -456,10 +459,16 @@ void Uc8179Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t* 
 }
 
 bool Uc8179Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*, RefreshMode mode, bool turnOff) {
+  if (_g16OnPanel && mode == RefreshMode::Fast && fb) {
+    leaveGray16(bus, fb, turnOff);
+    return false;  // already on the glass
+  }
   return startBw(bus, fb, mode, turnOff, false);
 }
 
 bool Uc8179Driver::startBw(EpdBus& bus, const uint8_t* fb, RefreshMode mode, bool turnOff, bool window) {
+  _g16OnPanel = false;
+  _g16Begun = false;
   // Leaving the reader: the first fast B/W screen after a text AA page runs one
   // clean (Half) refresh, which clears the page's ghost from the new screen.
   if (mode == RefreshMode::Fast && _textAaRestoreOwed && !_readerRefresh) mode = RefreshMode::Half;
@@ -586,6 +595,7 @@ void Uc8179Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
 }
 
 void Uc8179Driver::requestResync(uint8_t settlePasses) {
+  _g16OnPanel = false;
   _textAa.invalidate();
   _textAaRestoreOwed = false;
   _absoluteInput = false;
@@ -813,6 +823,7 @@ void Uc8179Driver::writeGrayscalePlaneStrip(EpdBus& bus, GrayPlane plane, const 
 // a full refresh requested inside the reader becomes the DC-balanced clean
 // pass; the page after an OTP GC uses the first-page waveform.
 void Uc8179Driver::displayTextPage(EpdBus& bus, bool turnOff) {
+  _g16OnPanel = false;
   using Page = TextPagePolicy::Page;
   const Page page = _textPolicy.next();
   // The UC8179 rows are stock's conversions of these profiles; stock takes
@@ -1049,21 +1060,10 @@ void Uc8179Driver::cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) {
   // RAM restoration does not cancel a requested physical clean.
 }
 
-// --- 16-level images (X4 Pro), from jpirnay/freeink-sdk feat/x4pro-gray16 ---------------------------------
-
-namespace {
-// uc8179_gray16::kLevelTenths as the int16_t x10 the PanelDriver::gray16LevelLstar() contract hands out.
-constexpr int16_t kGray16LevelLstarX10[16] = {749, 675, 643, 611, 580, 547, 515, 487,
-                                              458, 423, 387, 331, 303, 250, 215, 165};
-template <size_t... I>
-constexpr bool lstarTableMatches(std::index_sequence<I...>) {
-  return ((kGray16LevelLstarX10[I] == static_cast<int16_t>(uc8179_gray16::kLevelTenths[I])) && ...);
-}
-static_assert(lstarTableMatches(std::make_index_sequence<16>{}), "gray16 L* copy drifted from the LUT header");
-}  // namespace
+// --- 16-level images and pages (X4 Pro); lut/Uc8179Gray16TextLuts.h -----------------------------------------
 
 void Uc8179Driver::runTableFrame(EpdBus& bus, const uint8_t* bw, const uint8_t* red, const uint8_t* tables,
-                                 const uint8_t* registers, const size_t registersLen) {
+                                 const uint8_t* registers, const size_t registersLen, const bool hold) {
   bus.waitBusy(" 8179_table_ready");
   restoreBwConfiguration(bus);
   _directGrayPass = false;
@@ -1098,19 +1098,16 @@ void Uc8179Driver::runTableFrame(EpdBus& bus, const uint8_t* bw, const uint8_t* 
   }
   bus.cmd(CMD_DISPLAY_REFRESH);
   bus.waitRefreshComplete(" 8179_table_DRF");
-  bus.cmd(CMD_POWER_OFF);
-  bus.waitBusy(" 8179_table_POF");
-  _isScreenOn = false;
+  if (!hold) {
+    bus.cmd(CMD_POWER_OFF);
+    bus.waitBusy(" 8179_table_POF");
+    _isScreenOn = false;
+  }
   // The frame's registers (and the reset below) replace the measured VCOM_DC:
   // the next powerOn() writes it back.
   _vcomDefault = false;
-  if (registersLen) {
-    // Back to the controller's own settings: a reset returns what the frame changed to its power-on values, which
-    // every other frame assumes (this driver never sets them), and the init puts back what it does set. A reset
-    // drives no pixel.
-    bus.reset(50);
-    initController(bus);
-    _directGrayConfigured = false;
+  if (registersLen && !hold) {
+    resetAfterTables(bus);
   }
   // The glass holds whatever these tables made of each code, which no retained plane describes: no text history
   // survives, and the next frame is a full one.
@@ -1119,59 +1116,244 @@ void Uc8179Driver::runTableFrame(EpdBus& bus, const uint8_t* bw, const uint8_t* 
   _oldPlaneValid = false;
   _bwPlanesSynced = false;
   _redriveAfterGray = false;
+  _g16OnPanel = false;
+}
+
+void Uc8179Driver::resetAfterTables(EpdBus& bus) {
+  // A reset returns what the frames changed to its power-on values, which every other frame assumes (this driver
+  // never sets them), and the init puts back what it does set. A reset drives no pixel.
+  bus.reset(50);
+  initController(bus);
+  _directGrayConfigured = false;
 }
 
 bool Uc8179Driver::supportsGray16Image() const { return BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro; }
 
-const int16_t* Uc8179Driver::gray16LevelLstar() const { return supportsGray16Image() ? kGray16LevelLstarX10 : nullptr; }
+const int16_t* Uc8179Driver::gray16LevelLstar() const {
+  return supportsGray16Image() ? uc8179_gray16_text::kImageLevelTenths : nullptr;
+}
+
+namespace {
+void expandTables(const uc8179_gray16_text::Frame& frame, uint8_t out[5 * GRAY_LUT_LEN]) {
+  memset(out, 0, 5 * GRAY_LUT_LEN);
+  const auto row = [out](const unsigned table, const uint8_t phases, const uint8_t* frames) {
+    uint8_t* t = out + table * GRAY_LUT_LEN;
+    t[0] = phases;
+    memcpy(t + 1, frames, 4);
+    t[5] = 1;
+  };
+  const uint8_t vcom[4] = {frame.total, 0, 0, 0};
+  row(0, 0, vcom);
+  static constexpr uint8_t kTableOfCode[4] = {4, 2, 3, 1};  // 0x24 BB, 0x22 BW, 0x23 WB, 0x21 WW
+  for (unsigned c = 0; c < 4; ++c) row(kTableOfCode[c], frame.code[c].phases, frame.code[c].frames);
+}
+
+constexpr bool framesFill(const uc8179_gray16_text::Frame& frame) {
+  for (const auto& row : frame.code)
+    if (row.frames[0] + row.frames[1] + row.frames[2] + row.frames[3] != frame.total) return false;
+  return true;
+}
+static_assert(framesFill(uc8179_gray16_text::kTurn) && framesFill(uc8179_gray16_text::kPass1) &&
+                  framesFill(uc8179_gray16_text::kPass2),
+              "every row must end with its frame");
+}  // namespace
+
+uint16_t Uc8179Driver::gray16DeepLevels() const {
+  return supportsGray16Image() ? uc8179_gray16_text::kBlackBaseLevels : 0;
+}
+
+const int16_t* Uc8179Driver::gray16TextLevelLstar() const {
+  return supportsGray16Image() ? uc8179_gray16_text::kLevelTenths : nullptr;
+}
+
+const int16_t* Uc8179Driver::gray16TextPictureLstar() const {
+  return supportsGray16Image() ? uc8179_gray16_text::kPictureLevelTenths : nullptr;
+}
+
+bool Uc8179Driver::setGray16Turn(const uint8_t scrubEvery) {
+  if (!supportsGray16Image()) return false;
+  _g16ScrubEvery = scrubEvery;
+  return true;
+}
+
+bool Uc8179Driver::allocateGray16() {
+#if !defined(BOARD_HAS_PSRAM)
+  return false;
+#else
+  if (_g16Black) return true;
+  auto* block = static_cast<uint8_t*>(
+      heap_caps_malloc(static_cast<size_t>(_bufferSize) * 6, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!block) return false;
+  _g16Black = block;
+  _g16Pure = block + _bufferSize;
+  for (int pass = 0; pass < 2; ++pass) {
+    _g16Red[pass] = block + _bufferSize * (2 + 2 * pass);
+    _g16Bw[pass] = _g16Red[pass] + _bufferSize;
+  }
+  return true;
+#endif
+}
+
+// True when the planes describe the glass, taking them from the last B/W frame when that is what it shows.
+bool Uc8179Driver::gray16GlassKnown() {
+  if (_g16OnPanel) return true;
+  if (!_grayBase || !_grayBaseValid || !_oldPlaneValid || _needFullClear || _redriveAfterGray || _textAaRestoreOwed ||
+      _textAa.onPanel())
+    return false;
+  for (uint32_t i = 0; i < _bufferSize; ++i) _g16Black[i] = static_cast<uint8_t>(~_grayBase[i]);
+  memset(_g16Pure, 0xFF, _bufferSize);
+  return true;
+}
+
+void Uc8179Driver::runGray16Turn(EpdBus& bus, const uint8_t* base, const bool hold) {
+  for (uint32_t i = 0; i < _bufferSize; ++i) {
+    const uint8_t black = _g16Black[i], pure = _g16Pure[i];
+    const uint8_t toWhite = base[i], toBlack = static_cast<uint8_t>(~base[i]);
+    const uint8_t dark = black, light = static_cast<uint8_t>(~black & ~pure);
+    _g16Red[0][i] = static_cast<uint8_t>(toWhite & (dark | light));
+    _g16Bw[0][i] = static_cast<uint8_t>((toBlack & ~(black & pure)) | (toWhite & light));
+  }
+  uint8_t tables[5 * GRAY_LUT_LEN];
+  expandTables(uc8179_gray16_text::kTurn, tables);
+  uint8_t registers[sizeof(uc8179_gray16_text::kRegisters) + 3];
+  memcpy(registers, uc8179_gray16_text::kRegisters, sizeof(uc8179_gray16_text::kRegisters));
+  const uint8_t vcom[3] = {CMD_VCOM_DC, 1, _vcomDc};
+  memcpy(registers + sizeof(uc8179_gray16_text::kRegisters), vcom, sizeof(vcom));
+  runTableFrame(bus, _g16Bw[0], _g16Red[0], tables, registers, sizeof(registers), hold);
+}
+
+bool Uc8179Driver::beginGray16Text(EpdBus& bus, const uint8_t* base, const uint8_t* soft) {
+  (void)soft;  // no level is pulled back inside the turn: gray16TextSoftLevel() is -1
+  if (!supportsGray16Image() || !base || !allocateGray16()) return false;
+  finishTextPage(bus);
+  if (_g16ScrubEvery != 0 && _g16Turns < _g16ScrubEvery && gray16GlassKnown()) {
+    runGray16Turn(bus, base, true);
+    ++_g16Turns;
+  } else {
+    display(bus, base, nullptr, RefreshMode::Full, false);
+    memset(_g16Black, 0, _bufferSize);  // a full refresh starts every pixel from paper
+    memset(_g16Pure, 0xFF, _bufferSize);
+    _g16Turns = 0;
+  }
+  // `base` may be the framebuffer the caller renders the levels into next.
+  if (_grayBase) memcpy(_grayBase, base, _bufferSize);
+  _g16OnPanel = false;
+  _g16Begun = true;
+  return true;
+}
+
+bool Uc8179Driver::finishGray16Text(EpdBus& bus, const uint8_t* levels, const bool turnOff) {
+  (void)turnOff;  // the passes change registers only a reset puts back, so the panel always ends powered off
+  if (!_g16Begun) return false;
+  _g16Begun = false;
+  if (!levels) {  // abandoned: the glass shows the B/W base
+    if (_isScreenOn) {
+      bus.cmd(CMD_POWER_OFF);
+      bus.waitBusy(" 8179_g16_POF");
+      _isScreenOn = false;
+    }
+    resetAfterTables(bus);
+    if (_grayBase) {
+      for (uint32_t i = 0; i < _bufferSize; ++i) _g16Black[i] = static_cast<uint8_t>(~_grayBase[i]);
+      memset(_g16Pure, 0xFF, _bufferSize);
+      _g16OnPanel = true;
+    }
+    _needFullClear = true;  // only the turn knows this glass
+    return true;
+  }
+  runGray16Passes(bus, levels, uc8179_gray16_text::kPaths);
+  _g16OnPanel = true;
+  return true;
+}
+
+// Both gray passes, from a B/W base that is up; the planes then describe the glass.
+void Uc8179Driver::runGray16Passes(EpdBus& bus, const uint8_t* levels, const uc8179_gray16_text::Path* paths) {
+  namespace g = uc8179_gray16_text;
+  // One sweep over the 192 KB of levels: both passes' selectors and what the glass will show. Each entry holds a
+  // level pair's bits, two per plane: pass 1 red, bw, pass 2 red, bw, black base, pure.
+  uint16_t pairBits[256];  // 512 B of stack, on the render task
+  for (int pair = 0; pair < 256; ++pair) {
+    const auto two = [pair](const auto bitOf) { return bitOf(pair >> 4) << 1 | bitOf(pair & 15); };
+    pairBits[pair] = static_cast<uint16_t>(two([paths](int l) { return paths[l].pass1 >> 1; }) << 10 |
+                                           two([paths](int l) { return paths[l].pass1 & 1; }) << 8 |
+                                           two([paths](int l) { return paths[l].pass2 >> 1; }) << 6 |
+                                           two([paths](int l) { return paths[l].pass2 & 1; }) << 4 |
+                                           two([paths](int l) { return paths[l].whiteBase ? 0 : 1; }) << 2 |
+                                           two([](int l) { return l == 0 || l == 15 ? 1 : 0; }));
+  }
+  const uint8_t* src = levels;
+  for (uint32_t i = 0; i < _bufferSize; ++i, src += 4) {
+    const uint16_t p0 = pairBits[src[0]], p1 = pairBits[src[1]], p2 = pairBits[src[2]], p3 = pairBits[src[3]];
+    const auto plane = [&](const int shift) {
+      return static_cast<uint8_t>((p0 >> shift & 3) << 6 | (p1 >> shift & 3) << 4 | (p2 >> shift & 3) << 2 |
+                                  (p3 >> shift & 3));
+    };
+    const uint8_t black = plane(2), pure = plane(0);
+    // Old ink under new paper takes pass 2's strongest row; standing paper is left alone.
+    const uint8_t clean = static_cast<uint8_t>(pure & ~black & (_g16Black[i] | ~_g16Pure[i]));
+    _g16Red[0][i] = plane(10);
+    _g16Bw[0][i] = plane(8);
+    _g16Red[1][i] = static_cast<uint8_t>(plane(6) | clean);
+    _g16Bw[1][i] = static_cast<uint8_t>(plane(4) | clean);
+    _g16Black[i] = black;
+    _g16Pure[i] = pure;
+  }
+  for (int pass = 0; pass < 2; ++pass) {
+    uint8_t tables[5 * GRAY_LUT_LEN];
+    expandTables(pass == 0 ? g::kPass1 : g::kPass2, tables);
+    const uint8_t* own = pass == 0 ? g::kRegisters : g::kPass2Registers;
+    const size_t ownLen = pass == 0 ? sizeof(g::kRegisters) : sizeof(g::kPass2Registers);
+    uint8_t registers[sizeof(g::kPass2Registers) + 3];
+    memcpy(registers, own, ownLen);
+    const uint8_t vcom[3] = {CMD_VCOM_DC, 1, _vcomDc};
+    memcpy(registers + ownLen, vcom, sizeof(vcom));
+    runTableFrame(bus, _g16Bw[pass], _g16Red[pass], tables, registers, ownLen + sizeof(vcom), pass == 0);
+  }
+}
+
+// The next B/W frame after a 16-level page, by the turn: no flash, and the driver is back in its ordinary B/W state.
+void Uc8179Driver::leaveGray16(EpdBus& bus, const uint8_t* fb, const bool turnOff) {
+  (void)turnOff;  // runTableFrame() without hold powers the panel off
+  runGray16Turn(bus, fb, false);
+  if (_grayBase) {
+    memcpy(_grayBase, fb, _bufferSize);
+    _grayBaseValid = true;
+  }
+  streamPlane(bus, CMD_DTM1, fb);
+  streamPlane(bus, CMD_DTM2, fb);
+  _oldPlaneValid = true;
+  _bwPlanesSynced = true;
+  _needFullClear = false;
+}
+
+bool Uc8179Driver::displayLabFrame(EpdBus& bus, const uint8_t* bw, const uint8_t* red, const uint8_t* tables,
+                                   const uint8_t* registers, const size_t registersLen, const bool hold) {
+  if (!supportsGray16Image() || !bw || !red || !tables || (registersLen && !registers)) return false;
+  runTableFrame(bus, bw, red, tables, registers, registersLen, hold);
+  return true;
+}
 
 bool Uc8179Driver::displayGray16Image(EpdBus& bus, const uint8_t* levels, const RefreshMode mode, const bool turnOff) {
   (void)mode;     // the levels were measured on a full-refresh base, so the base is always one
-  (void)turnOff;  // every pass powers the panel off at its end
-  if (!supportsGray16Image() || !levels) return false;
-#if !defined(BOARD_HAS_PSRAM)
-  (void)bus;
-  return false;  // the three planes below live in PSRAM; a build without it has no X4 Pro
-#else
-  // The base and each pass's two selector planes, 1 bpp in the framebuffer's layout (pixel p at byte p / 8, bit
-  // 7 - p % 8; _w is a multiple of 8). 3 x 48 KB: PSRAM, which this board always has; freed below.
-  auto* planes = static_cast<uint8_t*>(
-      heap_caps_malloc(static_cast<size_t>(_bufferSize) * 3, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  if (!planes) return false;  // no PSRAM for the planes: nothing was sent
-  uint8_t* const base = planes;
-  uint8_t* const red = planes + _bufferSize;
-  uint8_t* const bw = red + _bufferSize;
-  const uint32_t pixels = static_cast<uint32_t>(_w) * _h;
-  const auto levelAt = [levels](const uint32_t p) -> uint8_t {
-    const uint8_t pair = levels[p >> 1];
-    return (p & 1) ? static_cast<uint8_t>(pair & 0x0F) : static_cast<uint8_t>(pair >> 4);
-  };
-  memset(base, 0, _bufferSize);
-  for (uint32_t p = 0; p < pixels; ++p) {
-    if (uc8179_gray16::kPaths[levelAt(p)].whiteBase) base[p >> 3] |= static_cast<uint8_t>(0x80 >> (p & 7));
-  }
+  (void)turnOff;  // the passes change registers only a reset puts back, so the panel always ends powered off
+  if (!supportsGray16Image() || !levels || !allocateGray16()) return false;
+  finishTextPage(bus);
+  // The base goes up from one of the selector planes, which the passes then overwrite.
+  uint8_t* const base = _g16Bw[0];
+  uint8_t pairBase[256];  // the white-base bits of a level pair
+  const auto* paths = uc8179_gray16_text::kImagePaths;
+  for (int pair = 0; pair < 256; ++pair)
+    pairBase[pair] = static_cast<uint8_t>(paths[pair >> 4].whiteBase << 1 | (paths[pair & 15].whiteBase ? 1 : 0));
+  const uint8_t* src = levels;
+  for (uint32_t i = 0; i < _bufferSize; ++i, src += 4)
+    base[i] = static_cast<uint8_t>(pairBase[src[0]] << 6 | pairBase[src[1]] << 4 | pairBase[src[2]] << 2 |
+                                   pairBase[src[3]]);
   display(bus, base, nullptr, RefreshMode::Full, false);
-  for (int pass = 0; pass < 2; ++pass) {
-    memset(red, 0, _bufferSize);
-    memset(bw, 0, _bufferSize);
-    for (uint32_t p = 0; p < pixels; ++p) {
-      const uc8179_gray16::Path& path = uc8179_gray16::kPaths[levelAt(p)];
-      const uint8_t code = pass == 0 ? path.pass1 : path.pass2;  // DTM1 * 2 + DTM2
-      const auto bit = static_cast<uint8_t>(0x80 >> (p & 7));
-      if (code & 2) red[p >> 3] |= bit;
-      if (code & 1) bw[p >> 3] |= bit;
-    }
-    if (pass == 0) {
-      runTableFrame(bus, bw, red, uc8179_gray16::kPass1Tables, uc8179_gray16::kPass1Registers,
-                    sizeof(uc8179_gray16::kPass1Registers));
-    } else {
-      runTableFrame(bus, bw, red, uc8179_gray16::kPass2Tables, uc8179_gray16::kPass2Registers,
-                    sizeof(uc8179_gray16::kPass2Registers));
-    }
-  }
-  heap_caps_free(planes);
+  memset(_g16Black, 0, _bufferSize);  // a full refresh starts every pixel from paper
+  memset(_g16Pure, 0xFF, _bufferSize);
+  runGray16Passes(bus, levels, paths);
+  // _g16OnPanel stays false: a full-screen picture is cleared by a full refresh, not by the turn.
   return true;
-#endif
 }
 
 // Per-board config injection, same idiom as the other drivers: define

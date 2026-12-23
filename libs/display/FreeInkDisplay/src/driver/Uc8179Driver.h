@@ -22,6 +22,10 @@
 
 namespace freeink {
 
+namespace uc8179_gray16_text {
+struct Path;
+}
+
 struct Uc8179Config {
   // PSR (0x00) byte 0, as written at INIT. The OEM writes 0x3B here (REG bit5=1)
   // and re-asserts (psr0 & 0xDF)=0x1B (REG=0 -> OTP LUTs) just before every PON.
@@ -118,16 +122,30 @@ class Uc8179Driver : public PanelDriver {
   void displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, const unsigned char* lut, bool factoryMode) override;
   void cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) override;
 
-  // --- 16-level images (X4 Pro): Free-Ink #220's shape with this panel's doses (lut/Uc8179Gray16Luts.h) ---
+  // --- 16-level images (X4 Pro): a full refresh, then the 16-level pages' two passes (lut/Uc8179Gray16TextLuts.h) ---
   // Ported from jpirnay/freeink-sdk feat/x4pro-gray16 (d95e37a1, 5a16c8e9, 377d561a) without its 8-bit canvas
   // adapter: the host supplies the 4 bpp levels itself (CrossPoint's SleepGray16 / picture pages).
   // A B/W base by a full refresh, then two table passes, each choosing one of four LUT rows per pixel by its
   // code. X4 Pro only: the doses and levels were measured on its UC8179 panel. `mode` and `turnOff` are
   // ignored (the base is always a full refresh, every pass powers the panel off), and the next frame is a full
-  // one. No text-turn API (beginGray16Text): gray16DeepLevels() stays 0.
+  // one.
   bool supportsGray16Image() const override;
   bool displayGray16Image(EpdBus& bus, const uint8_t* levels, RefreshMode mode, bool turnOff) override;
   const int16_t* gray16LevelLstar() const override;
+  // --- 16-level pages without a flash (lut/Uc8179Gray16TextLuts.h) ---
+  // beginGray16Text() turns from the page on the glass to the B/W base and finishGray16Text() runs the two gray
+  // passes; both wait their refreshes out. The turn needs to know what the glass shows: a 16-level page, or a B/W
+  // frame this driver drew. Anything else, and every setGray16Turn() pages, starts from a full refresh. The next
+  // Fast B/W frame leaves the page through the same turn, not a flash.
+  uint16_t gray16DeepLevels() const override;
+  const int16_t* gray16TextLevelLstar() const override;
+  const int16_t* gray16TextPictureLstar() const override;
+  bool beginGray16Text(EpdBus& bus, const uint8_t* base, const uint8_t* soft) override;
+  bool finishGray16Text(EpdBus& bus, const uint8_t* levels, bool turnOff) override;
+  bool setGray16Turn(uint8_t scrubEvery) override;
+  // `tables`: the five 42-byte tables for 0x20..0x24; `registers`: records of command, length, bytes.
+  bool displayLabFrame(EpdBus& bus, const uint8_t* bw, const uint8_t* red, const uint8_t* tables,
+                       const uint8_t* registers, size_t registersLen, bool hold) override;
 
  private:
   X4ProTextAa _textAa;
@@ -152,9 +170,28 @@ class Uc8179Driver : public PanelDriver {
   void startBwRefresh(EpdBus& bus, bool fast, bool window);
   // One activation with external tables: `red` to DTM1, `bw` to DTM2, the five 42-byte tables for 0x20..0x24,
   // then `registers` (records of command, length, bytes), which win over the tables' setup. After register
-  // writes the controller is reset and initialised again. The 16-level passes run through it.
+  // writes the controller is reset and initialised again. The 16-level passes run through it. `hold` skips the
+  // power-off and that reset, for a table frame that follows at once.
   void runTableFrame(EpdBus& bus, const uint8_t* bw, const uint8_t* red, const uint8_t* tables,
-                     const uint8_t* registers, size_t registersLen);
+                     const uint8_t* registers, size_t registersLen, bool hold = false);
+  // Back to the settings every other frame assumes, after table frames that changed registers.
+  void resetAfterTables(EpdBus& bus);
+  // What the glass shows, as the 16-level turn needs it: two planes, bit set = `_g16Black`: at or below the base
+  // split (black base), `_g16Pure`: exactly paper or black. Then the selector planes of the two passes (the turn
+  // borrows the first pair). One PSRAM block, 6 x 48 KB, kept from the first 16-level page on.
+  bool allocateGray16();
+  bool gray16GlassKnown();
+  void runGray16Turn(EpdBus& bus, const uint8_t* base, bool hold);
+  void runGray16Passes(EpdBus& bus, const uint8_t* levels, const uc8179_gray16_text::Path* paths);
+  void leaveGray16(EpdBus& bus, const uint8_t* fb, bool turnOff);
+  uint8_t* _g16Black = nullptr;
+  uint8_t* _g16Pure = nullptr;
+  uint8_t* _g16Red[2] = {};
+  uint8_t* _g16Bw[2] = {};
+  bool _g16OnPanel = false;  // the planes describe the glass
+  bool _g16Begun = false;    // base up, passes owed
+  uint8_t _g16ScrubEvery = 15;
+  uint8_t _g16Turns = 0;
   void configureDirectGrayscale(EpdBus& bus);
   void restoreBwConfiguration(EpdBus& bus);
   // Restore the shown text-AA page into DTM1 if cleanup deferred it and the

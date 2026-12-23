@@ -1382,8 +1382,28 @@ bool FreeInkDisplay::displayGray16Image(const uint8_t* levels, RefreshMode mode,
   return _driver->displayGray16Image(_bus, levels, toInternal(mode), turnOffScreen);
 }
 
+bool FreeInkDisplay::displayLabFrame(const uint8_t* bw, const uint8_t* red, const uint8_t* tables,
+                                     const uint8_t* registers, size_t registersLen, bool hold) {
+  IdleHookScope idleHookScope{_driver};
+  if (!supportsGray16Image()) return false;
+  cancelGrayscalePass();
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+  _shadowValid = false;
+  _redRamSynced = false;
+  return _driver->displayLabFrame(_bus, bw, red, tables, registers, registersLen, hold);
+}
+
 const int16_t* FreeInkDisplay::gray16LevelLstar() const {
   return supportsGray16Image() ? _driver->gray16LevelLstar() : nullptr;
+}
+
+const int16_t* FreeInkDisplay::gray16TextLevelLstar() const {
+  return supportsGray16Image() ? _driver->gray16TextLevelLstar() : nullptr;
+}
+
+const int16_t* FreeInkDisplay::gray16TextPictureLstar() const {
+  return supportsGray16Image() ? _driver->gray16TextPictureLstar() : nullptr;
 }
 
 uint16_t FreeInkDisplay::gray16DeepLevels() const {

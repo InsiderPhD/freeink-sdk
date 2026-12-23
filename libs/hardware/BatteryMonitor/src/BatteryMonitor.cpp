@@ -852,6 +852,16 @@ bool BatteryMonitor::configureCharger() {
 #endif
 }
 
+// TEMP DIAG
+bool BatteryMonitor::readChargerRegister(uint8_t reg, uint8_t& out) {
+#if FREEINK_BATTERY_I2C_GAUGE
+  const auto& c = activeCharger();
+  return c.addr != 0 && readReg8(c.addr, reg, out);
+#else
+  return false;
+#endif
+}
+
 bool BatteryMonitor::loadDesignCapacity() {
 #if FREEINK_BATTERY_I2C_GAUGE
   const auto& g = BoardConfig::ACTIVE.batteryGauge;

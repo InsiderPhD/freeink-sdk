@@ -298,6 +298,25 @@ class PanelDriver {
   // has no measured table, or a calibration hook replaced the paths it was
   // measured with.
   virtual const int16_t* gray16LevelLstar() const { return nullptr; }
+  // The same for the 16-level text turn (beginGray16Text), where a panel draws it with other doses.
+  virtual const int16_t* gray16TextLevelLstar() const { return gray16LevelLstar(); }
+  // The text turn's levels again, inside a picture: where the tones depend on how much of the panel is driven.
+  virtual const int16_t* gray16TextPictureLstar() const { return gray16TextLevelLstar(); }
+  // Waveform calibration (development builds): one refresh with the caller's own tables, on a panel whose tables
+  // the driver can replace. `red` / `bw` select one of four table rows per pixel, `tables` and `registers` are in
+  // the panel's own format. `hold` leaves the panel powered with the frame's registers, for another lab frame
+  // right after it; the last frame of a sequence must not hold. False = not supported here; nothing was sent.
+  virtual bool displayLabFrame(EpdBus& bus, const uint8_t* bw, const uint8_t* red, const uint8_t* tables,
+                               const uint8_t* registers, size_t registersLen, bool hold) {
+    (void)bus;
+    (void)bw;
+    (void)red;
+    (void)tables;
+    (void)registers;
+    (void)registersLen;
+    (void)hold;
+    return false;
+  }
   // 16-level text (beginGray16Text): bit l set when level l's path starts with
   // the deep black, i.e. the levels the text base must draw black. 0 = none or
   // unsupported. gray16TextSoftLevel(): the deep level pulled back inside the

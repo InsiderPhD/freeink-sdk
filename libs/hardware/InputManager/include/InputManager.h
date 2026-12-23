@@ -123,6 +123,9 @@ class InputManager {
     uint8_t reportedCount;
     bool idsStable;
     MultiTouchPoint points[MAX_TOUCH_CONTACTS];
+    // Track ids (bit per id) the Picco ghost filter left out of `points`. Such a
+    // contact may be a real finger that is still down, and can come back.
+    uint32_t hiddenIds;
   };
 
   // True if this board has a touch controller configured.

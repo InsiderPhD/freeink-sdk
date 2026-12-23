@@ -123,6 +123,8 @@ public:
     // Returns false (and changes nothing) on other boards, on a Picco whose charger
     // is an AW32001, or if the charger can't be reached.
     static bool configureCharger();
+    // TEMP DIAG: raw charger register read.
+    static bool readChargerRegister(uint8_t reg, uint8_t& out);
 
 private:
     bool hasAdcBackend() const;
